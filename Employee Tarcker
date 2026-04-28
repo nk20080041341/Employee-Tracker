@@ -1,0 +1,1864 @@
+import { useState, useEffect, useMemo } from "react";
+
+/* ============================================================
+   CA TASK LEDGER — Inline-styled (no Tailwind required)
+   Tailored for CA Rakesh Kumar's team & clients
+   ============================================================ */
+
+const TEAM = ["Rakesh", "Neeraj", "Moni", "Sachin", "Swati", "Vandana", "Mitali", "Rishita", "All"];
+
+const CLIENTS = [
+  "Tabeer Hospitality", "Propah Hospitality", "Cultured Boy", "Barefoot",
+  "Craftsman", "Satsang", "Gshot", "Grindbar", "Grumps", "Shield Recruitment",
+  "Elite Market Research",
+  "All"
+];
+
+const CATEGORIES = [
+  "GST", "TDS", "Tally Entry", "Reconciliation", "ITR Filing",
+  "Audit", "Document Drafting", "Compliance", "Banking", "Other"
+];
+
+const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
+const STATUSES = ["pending", "in_progress", "done"];
+const STATUS_LABEL = { pending: "Pending", in_progress: "In Progress", done: "Done" };
+
+const RECURRENCE_TYPES = ["once", "daily", "weekly", "monthly"];
+const RECURRENCE_LABEL = { once: "One-time", daily: "Daily", weekly: "Weekly", monthly: "Monthly" };
+
+// JS getDay(): 0=Sun, 1=Mon, ..., 6=Sat
+const DAYS_OF_WEEK = [
+  { idx: 1, short: "Mon", full: "Monday" },
+  { idx: 2, short: "Tue", full: "Tuesday" },
+  { idx: 3, short: "Wed", full: "Wednesday" },
+  { idx: 4, short: "Thu", full: "Thursday" },
+  { idx: 5, short: "Fri", full: "Friday" },
+  { idx: 6, short: "Sat", full: "Saturday" },
+  { idx: 0, short: "Sun", full: "Sunday" },
+];
+
+const STORAGE_KEY = "ca_task_ledger_v1";
+
+/* ---------- helpers ---------- */
+const todayISO = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+const fmtDate = (s) => {
+  if (!s) return "—";
+  const d = new Date(s + "T00:00:00");
+  return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short" });
+};
+
+const fmtDateLong = () => {
+  const d = new Date();
+  return d.toLocaleDateString("en-IN", { weekday: "long", day: "2-digit", month: "long", year: "numeric" });
+};
+
+const fmtDateTime = (ms) =>
+  new Date(ms).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+
+const initialsOf = (name) => name.split(" ").map(p => p[0]).join("").slice(0, 2).toUpperCase();
+
+/* ---------- date math for recurrence ---------- */
+const isoOf = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+const parseISO = (s) => new Date(s + "T00:00:00");
+
+const addDaysISO = (iso, n) => {
+  const d = parseISO(iso);
+  d.setDate(d.getDate() + n);
+  return isoOf(d);
+};
+
+// Add months safely; clamps to last day of month if dayOfMonth > available days
+const addMonthsISO = (iso, monthsToAdd, dayOfMonth) => {
+  const d = parseISO(iso);
+  d.setDate(1); // avoid auto-rollover
+  d.setMonth(d.getMonth() + monthsToAdd);
+  const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(dayOfMonth, lastDay));
+  return isoOf(d);
+};
+
+/**
+ * Generate task instances for recurring tasks.
+ * Returns an array of task objects (each with unique id and own dueDate).
+ */
+function generateRecurringInstances(baseTask, rec) {
+  const instances = [];
+  const groupId = `g_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const makeInstance = (dueDate, occurrenceIdx) => ({
+    ...baseTask,
+    id: `t_${Date.now()}_${occurrenceIdx}_${Math.random().toString(36).slice(2, 6)}`,
+    dueDate,
+    status: "pending",
+    completedAt: null,
+    notes: [],
+    createdAt: Date.now(),
+    recurringGroupId: groupId,
+    recurringInfo: { type: rec.type, occurrence: occurrenceIdx + 1 },
+  });
+
+  if (rec.type === "daily") {
+    const count = Math.max(1, parseInt(rec.durationCount, 10) || 1);
+    for (let i = 0; i < count; i++) {
+      instances.push(makeInstance(addDaysISO(baseTask.dueDate, i), i));
+    }
+  } else if (rec.type === "weekly") {
+    const weeks = Math.max(1, parseInt(rec.durationCount, 10) || 1);
+    const days = (rec.daysOfWeek || []).slice().sort((a, b) => a - b);
+    if (days.length === 0) return [];
+    const start = parseISO(baseTask.dueDate);
+    let count = 0;
+    for (let i = 0; i < weeks * 7; i++) {
+      const d = new Date(start);
+      d.setDate(d.getDate() + i);
+      if (days.includes(d.getDay())) {
+        instances.push(makeInstance(isoOf(d), count++));
+      }
+    }
+  } else if (rec.type === "monthly") {
+    const months = Math.max(1, parseInt(rec.durationCount, 10) || 1);
+    const dom = Math.max(1, Math.min(31, parseInt(rec.dayOfMonth, 10) || 1));
+    // First instance: same month as start, but on dom
+    for (let i = 0; i < months; i++) {
+      const iso = addMonthsISO(baseTask.dueDate, i, dom);
+      instances.push(makeInstance(iso, i));
+    }
+  }
+
+  // Add total count to each instance for display
+  const total = instances.length;
+  return instances.map(t => ({
+    ...t,
+    recurringInfo: { ...t.recurringInfo, total },
+  }));
+}
+
+const colorForName = (name) => {
+  const palette = [
+    { bg: "#d1fae5", text: "#065f46" },
+    { bg: "#fef3c7", text: "#92400e" },
+    { bg: "#ffe4e6", text: "#9f1239" },
+    { bg: "#e0f2fe", text: "#075985" },
+    { bg: "#ede9fe", text: "#5b21b6" },
+    { bg: "#fed7aa", text: "#9a3412" },
+    { bg: "#ccfbf1", text: "#115e59" },
+  ];
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return palette[h % palette.length];
+};
+
+const priorityColor = (p) => {
+  if (p === "Urgent") return { bg: "#fef2f2", text: "#b91c1c", border: "#fecaca" };
+  if (p === "High") return { bg: "#fff7ed", text: "#c2410c", border: "#fed7aa" };
+  return { bg: "#fafaf9", text: "#57534e", border: "#e7e5e4" };
+};
+
+const newTask = () => ({
+  id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+  title: "",
+  description: "",
+  assignee: "Rakesh",
+  client: "Other",
+  category: "Other",
+  priority: "Normal",
+  status: "pending",
+  dueDate: todayISO(),
+  notes: [],
+  createdAt: Date.now(),
+  completedAt: null,
+});
+
+/* ============================================================
+   COMPONENT
+   ============================================================ */
+export default function CATaskLedger() {
+  const [tasks, setTasks] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [modalTask, setModalTask] = useState(null);
+  const [filterAssignee, setFilterAssignee] = useState("All");
+  const [filterClient, setFilterClient] = useState("All");
+  const [filterStatus, setFilterStatus] = useState("All");
+  const [filterCategory, setFilterCategory] = useState("All");
+  const [search, setSearch] = useState("");
+  const [expanded, setExpanded] = useState(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [manageOpen, setManageOpen] = useState(false);
+
+  // Load from localStorage
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) setTasks(JSON.parse(raw));
+    } catch (e) {
+      console.error("Load error:", e);
+    }
+    setLoading(false);
+  }, []);
+
+  // Save (debounced)
+  useEffect(() => {
+    if (loading) return;
+    setSaving(true);
+    const t = setTimeout(() => {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
+      } catch (e) {
+        console.error("Save error:", e);
+      }
+      setSaving(false);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [tasks, loading]);
+
+  const isOverdue = (t) => t.status !== "done" && t.dueDate && t.dueDate < todayISO();
+  const isToday = (t) => t.status !== "done" && t.dueDate === todayISO();
+
+  // VISIBILITY RULE:
+  // - Hide future tasks (dueDate > today) — they'll show automatically when their day arrives
+  // - Hide old completed tasks (dueDate < today AND status === done) — they're history
+  // - Show: today's tasks (any status) + past pending/in-progress (overdue)
+  const visibleTasks = useMemo(() => {
+    const today = todayISO();
+    return tasks.filter(t => {
+      if (!t.dueDate) return true; // tasks with no due date — keep visible
+      if (t.dueDate > today) return false; // future
+      if (t.dueDate < today && t.status === "done") return false; // past + done
+      return true;
+    });
+  }, [tasks]);
+
+  const futureCount = useMemo(() => {
+    const today = todayISO();
+    return tasks.filter(t => t.dueDate && t.dueDate > today).length;
+  }, [tasks]);
+
+  const filtered = useMemo(() => {
+    return visibleTasks
+      .filter(t => filterAssignee === "All" || t.assignee === filterAssignee)
+      .filter(t => filterClient === "All" || t.client === filterClient)
+      .filter(t => filterStatus === "All" || t.status === filterStatus)
+      .filter(t => filterCategory === "All" || t.category === filterCategory)
+      .filter(t => !search || (t.title + " " + t.description).toLowerCase().includes(search.toLowerCase()))
+      .sort((a, b) => {
+        if (a.status === "done" && b.status !== "done") return 1;
+        if (b.status === "done" && a.status !== "done") return -1;
+        const ao = isOverdue(a), bo = isOverdue(b);
+        if (ao && !bo) return -1;
+        if (bo && !ao) return 1;
+        if (a.dueDate && b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+        return 0;
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleTasks, filterAssignee, filterClient, filterStatus, filterCategory, search]);
+
+  const stats = useMemo(() => ({
+    total: visibleTasks.length,
+    pending: visibleTasks.filter(t => t.status === "pending").length,
+    inProg: visibleTasks.filter(t => t.status === "in_progress").length,
+    done: visibleTasks.filter(t => t.status === "done").length,
+    overdue: visibleTasks.filter(isOverdue).length,
+    today: visibleTasks.filter(isToday).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [visibleTasks]);
+
+  const cycleStatus = (task) => {
+    const next = task.status === "pending" ? "in_progress" :
+                 task.status === "in_progress" ? "done" : "pending";
+    setTasks(prev => prev.map(t => t.id === task.id ? {
+      ...t,
+      status: next,
+      completedAt: next === "done" ? Date.now() : null,
+    } : t));
+  };
+
+  const upsertTask = (t) => {
+    setTasks(prev => {
+      const exists = prev.find(x => x.id === t.id);
+      return exists ? prev.map(x => x.id === t.id ? t : x) : [t, ...prev];
+    });
+    setModalTask(null);
+  };
+
+  const addManyTasks = (arr) => {
+    if (!arr || arr.length === 0) return;
+    setTasks(prev => [...arr, ...prev]);
+    setModalTask(null);
+  };
+
+  const deleteTask = (id) => {
+    if (!window.confirm("Delete this task?")) return;
+    setTasks(prev => prev.filter(t => t.id !== id));
+    if (expanded === id) setExpanded(null);
+  };
+
+  const bulkDeleteByIds = (ids) => {
+    if (!ids || ids.length === 0) return;
+    setTasks(prev => prev.filter(t => !ids.includes(t.id)));
+    if (expanded && ids.includes(expanded)) setExpanded(null);
+  };
+
+  const deleteAllForAssignee = (name) => {
+    if (!name) return;
+    setTasks(prev => prev.filter(t => t.assignee !== name));
+    setExpanded(null);
+  };
+
+  const addNote = (taskId) => {
+    if (!noteDraft.trim()) return;
+    setTasks(prev => prev.map(t => t.id === taskId ? {
+      ...t,
+      notes: [...(t.notes || []), { text: noteDraft.trim(), at: Date.now() }],
+    } : t));
+    setNoteDraft("");
+  };
+
+  const clearFilters = () => {
+    setFilterAssignee("All"); setFilterClient("All");
+    setFilterStatus("All"); setFilterCategory("All"); setSearch("");
+  };
+
+  const anyFilter = filterAssignee !== "All" || filterClient !== "All" ||
+                    filterStatus !== "All" || filterCategory !== "All" || search;
+
+  if (loading) {
+    return <div style={{ padding: 40, textAlign: "center", color: "#888" }}>Loading…</div>;
+  }
+
+  return (
+    <div style={styles.root}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+        * { box-sizing: border-box; }
+        body { margin: 0; }
+        input:focus, textarea:focus, select:focus { outline: none; border-color: #78716c !important; }
+        .ctl-btn-primary:hover { background: #3D2418 !important; }
+        .ctl-btn-ghost:hover { background: #f5f5f4 !important; }
+        .ctl-status-btn:hover { transform: scale(1.1); }
+      `}</style>
+
+      {/* HEADER */}
+      <header style={styles.header}>
+        <div style={styles.headerLeft}>
+          <div style={styles.logo}>21°</div>
+          <div>
+            <h1 style={styles.title}>Task Tracker</h1>
+            <p style={styles.subtitle}>21Degrees Advisory Services Private Limited · DAILY REPORTING</p>
+          </div>
+        </div>
+        <div style={styles.headerRight}>
+          <div style={{ textAlign: "right" }}>
+            <p style={styles.dateText}>{fmtDateLong()}</p>
+            <p style={styles.savedText}>
+              {saving ? "Saving…" : "All saved"}
+              {futureCount > 0 && <span style={{ color: "#78716c" }}> · {futureCount} scheduled ahead</span>}
+            </p>
+          </div>
+          <button
+            onClick={() => setManageOpen(true)}
+            className="ctl-btn-ghost"
+            style={styles.manageBtn}
+            title="Bulk manage tasks for a person"
+          >
+            ⚙ Manage
+          </button>
+          <button
+            onClick={() => setModalTask(newTask())}
+            className="ctl-btn-primary"
+            style={styles.addBtn}
+          >
+            + New Task
+          </button>
+        </div>
+      </header>
+
+      <div style={styles.divider} />
+
+      {/* STATS */}
+      <div style={styles.statsGrid}>
+        {[
+          { label: "Total", value: stats.total, sub: "all tasks", color: "#44403c" },
+          { label: "Pending", value: stats.pending, sub: "to start", color: "#57534e" },
+          { label: "In Progress", value: stats.inProg, sub: "ongoing", color: "#b45309" },
+          { label: "Today", value: stats.today, sub: "due today", color: "#0369a1" },
+          { label: "Overdue", value: stats.overdue, sub: "past due", color: "#b91c1c" },
+          { label: "Done", value: stats.done, sub: "completed", color: "#047857" },
+        ].map(s => (
+          <div key={s.label} style={styles.statCard}>
+            <p style={styles.statLabel}>{s.label}</p>
+            <p style={{ ...styles.statValue, color: s.color }}>{s.value}</p>
+            <p style={styles.statSub}>{s.sub}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* FILTERS */}
+      <div style={styles.filterBar}>
+        <div style={styles.searchWrap}>
+          <span style={styles.searchIcon}>⌕</span>
+          <input
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="Search tasks…"
+            style={styles.searchInput}
+          />
+        </div>
+
+        <FilterPill label="PERSON" value={filterAssignee} options={["All", ...TEAM]} onChange={setFilterAssignee} />
+        <FilterPill label="CLIENT" value={filterClient} options={["All", ...CLIENTS]} onChange={setFilterClient} />
+        <FilterPill
+          label="STATUS"
+          value={filterStatus}
+          display={STATUS_LABEL}
+          options={["All", "pending", "in_progress", "done"]}
+          onChange={setFilterStatus}
+        />
+        <FilterPill label="TYPE" value={filterCategory} options={["All", ...CATEGORIES]} onChange={setFilterCategory} />
+
+        {anyFilter && (
+          <button onClick={clearFilters} style={styles.clearBtn}>Clear all</button>
+        )}
+      </div>
+
+      {/* TASK LIST */}
+      <main style={styles.main}>
+        {filtered.length === 0 ? (
+          <div style={styles.emptyState}>
+            <div style={styles.emptyIcon}>
+              {tasks.length === 0 ? "☰" : visibleTasks.length === 0 && futureCount > 0 ? "✓" : "☰"}
+            </div>
+            <h3 style={styles.emptyTitle}>
+              {tasks.length === 0
+                ? "Ledger is empty"
+                : visibleTasks.length === 0 && futureCount > 0
+                  ? "All clear for today!"
+                  : "No matching tasks"}
+            </h3>
+            <p style={styles.emptySub}>
+              {tasks.length === 0
+                ? "Add your first task to get started."
+                : visibleTasks.length === 0 && futureCount > 0
+                  ? `${futureCount} future ${futureCount === 1 ? "task" : "tasks"} scheduled — they'll appear automatically on their due date.`
+                  : "Try clearing filters or change search."}
+            </p>
+            {tasks.length === 0 && (
+              <button onClick={() => setModalTask(newTask())} className="ctl-btn-primary" style={styles.addBtn}>
+                Add first task
+              </button>
+            )}
+          </div>
+        ) : (
+          <div>
+            {filtered.map((task, idx) => {
+              const overdue = isOverdue(task);
+              const today = isToday(task);
+              const isOpen = expanded === task.id;
+              const borderColor = overdue ? "#fecaca" : today ? "#bae6fd" : "#e7e5e4";
+              const avatarColors = colorForName(task.assignee);
+              const prioColors = priorityColor(task.priority);
+
+              return (
+                <div
+                  key={task.id}
+                  style={{
+                    ...styles.taskCard,
+                    border: `1px solid ${borderColor}`,
+                    opacity: task.status === "done" ? 0.55 : 1,
+                  }}
+                >
+                  {/* Top row */}
+                  <div style={styles.taskTop}>
+                    <button
+                      onClick={() => cycleStatus(task)}
+                      className="ctl-status-btn"
+                      style={styles.statusBtn}
+                      title="Click to change status"
+                    >
+                      {task.status === "done" ? "●" : task.status === "in_progress" ? "◐" : "○"}
+                      <span style={{
+                        ...styles.statusBtnInner,
+                        color: task.status === "done" ? "#059669" : task.status === "in_progress" ? "#d97706" : "#a8a29e",
+                      }} />
+                    </button>
+
+                    <span style={styles.taskIdx}>{String(idx + 1).padStart(2, "0")}</span>
+
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={styles.taskTitleRow}>
+                        <h3 style={{
+                          ...styles.taskTitle,
+                          textDecoration: task.status === "done" ? "line-through" : "none",
+                        }}>
+                          {task.title || <span style={{ color: "#a8a29e", fontStyle: "italic" }}>Untitled</span>}
+                        </h3>
+                        <div style={styles.taskBadges}>
+                          {overdue && <Badge color="#b91c1c" bg="#fef2f2" border="#fecaca">⚠ Overdue</Badge>}
+                          {today && !overdue && <Badge color="#0369a1" bg="#f0f9ff" border="#bae6fd">Today</Badge>}
+                          {task.recurringInfo && (
+                            <Badge color="#5b21b6" bg="#ede9fe" border="#ddd6fe">
+                              ↻ {RECURRENCE_LABEL[task.recurringInfo.type]} {task.recurringInfo.occurrence}/{task.recurringInfo.total}
+                            </Badge>
+                          )}
+                          {task.priority !== "Normal" && (
+                            <Badge color={prioColors.text} bg={prioColors.bg} border={prioColors.border}>
+                              {task.priority === "Urgent" ? "🔥 " : ""}{task.priority}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={styles.taskMeta}>
+                        <span style={styles.metaItem}>📁 {task.client}</span>
+                        <span style={styles.metaDot}>·</span>
+                        <span style={styles.metaItem}>{task.category}</span>
+                        <span style={styles.metaDot}>·</span>
+                        <span style={{ ...styles.metaItem, fontFamily: "'JetBrains Mono', monospace" }}>
+                          📅 {fmtDate(task.dueDate)}
+                        </span>
+                        <span style={{ ...styles.assigneeBadge, background: avatarColors.bg, color: avatarColors.text }}>
+                          <span style={styles.assigneeInitials}>{initialsOf(task.assignee)}</span>
+                          <span>{task.assignee}</span>
+                        </span>
+                        {(task.notes || []).length > 0 && (
+                          <span style={{ ...styles.metaItem, color: "#a8a29e" }}>
+                            💬 {task.notes.length}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={() => setExpanded(isOpen ? null : task.id)}
+                      className="ctl-btn-ghost"
+                      style={styles.expandBtn}
+                      title="Details"
+                    >
+                      {isOpen ? "▾" : "▸"}
+                    </button>
+                  </div>
+
+                  {/* Expanded section */}
+                  {isOpen && (
+                    <div style={styles.expandedSection}>
+                      {task.description && (
+                        <p style={styles.taskDesc}>{task.description}</p>
+                      )}
+
+                      <div style={styles.actionRow}>
+                        <button onClick={() => setModalTask({ ...task })} className="ctl-btn-ghost" style={styles.actionBtn}>
+                          ✎ Edit
+                        </button>
+                        <button onClick={() => deleteTask(task.id)} className="ctl-btn-ghost" style={{ ...styles.actionBtn, color: "#9f1239" }}>
+                          🗑 Delete
+                        </button>
+                        {task.completedAt && (
+                          <span style={styles.completedAt}>
+                            Done {fmtDateTime(task.completedAt)}
+                          </span>
+                        )}
+                      </div>
+
+                      <p style={styles.notesLabel}>NOTES & UPDATES</p>
+                      {(task.notes || []).map((n, i) => (
+                        <div key={i} style={styles.noteCard}>
+                          <p style={styles.noteText}>{n.text}</p>
+                          <p style={styles.noteTime}>{fmtDateTime(n.at)}</p>
+                        </div>
+                      ))}
+                      <div style={styles.noteInputRow}>
+                        <input
+                          value={noteDraft}
+                          onChange={e => setNoteDraft(e.target.value)}
+                          onKeyDown={e => e.key === "Enter" && addNote(task.id)}
+                          placeholder="Add note or update…"
+                          style={styles.noteInput}
+                        />
+                        <button onClick={() => addNote(task.id)} className="ctl-btn-primary" style={styles.sendBtn}>
+                          Send
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </main>
+
+      <footer style={styles.footer}>
+        <div style={styles.dividerSubtle} />
+        <p style={styles.footerText}>"Accurate ledgers make accurate businesses."</p>
+      </footer>
+
+      {modalTask && <TaskModal task={modalTask} onSave={upsertTask} onSaveMany={addManyTasks} onClose={() => setModalTask(null)} />}
+
+      {manageOpen && (
+        <ManageModal
+          tasks={tasks}
+          onClose={() => setManageOpen(false)}
+          onDeleteIds={bulkDeleteByIds}
+          onDeleteAllForUser={deleteAllForAssignee}
+          onEditTask={(task) => {
+            setManageOpen(false);
+            setModalTask({ ...task });
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+   FilterPill
+   ============================================================ */
+function FilterPill({ label, value, options, onChange, display }) {
+  const [open, setOpen] = useState(false);
+  const active = value !== "All";
+  const showLabel = display && display[value] ? display[value] : value;
+
+  return (
+    <div style={{ position: "relative" }}>
+      <button
+        onClick={() => setOpen(!open)}
+        style={{
+          ...styles.filterPill,
+          background: active ? "#2A1810" : "#fff",
+          color: active ? "#fef3c7" : "#44403c",
+          borderColor: active ? "#2A1810" : "#e7e5e4",
+        }}
+      >
+        <span style={{ fontSize: 9, opacity: 0.7, fontFamily: "'JetBrains Mono', monospace", letterSpacing: 1 }}>{label}</span>
+        <span style={{ fontWeight: 500 }}>{showLabel}</span>
+        <span style={{ fontSize: 10 }}>▾</span>
+      </button>
+      {open && (
+        <>
+          <div onClick={() => setOpen(false)} style={styles.dropdownOverlay} />
+          <div style={styles.dropdown}>
+            {options.map(opt => (
+              <button
+                key={opt}
+                onClick={() => { onChange(opt); setOpen(false); }}
+                style={{
+                  ...styles.dropdownItem,
+                  background: value === opt ? "#fafaf9" : "transparent",
+                  fontWeight: value === opt ? 600 : 400,
+                }}
+                onMouseEnter={e => e.currentTarget.style.background = "#f5f5f4"}
+                onMouseLeave={e => e.currentTarget.style.background = value === opt ? "#fafaf9" : "transparent"}
+              >
+                {display && display[opt] ? display[opt] : opt}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+   TaskModal
+   ============================================================ */
+function TaskModal({ task, onSave, onSaveMany, onClose }) {
+  const [draft, setDraft] = useState(task);
+  const set = (k, v) => setDraft(d => ({ ...d, [k]: v }));
+  const isNew = !task.title;
+
+  // Recurrence state — only used when creating a new task
+  const [rec, setRec] = useState({
+    type: "once",
+    daysOfWeek: [1, 2, 3, 4, 5], // Mon-Fri default
+    dayOfMonth: 1,
+    durationCount: 4, // e.g. 4 weeks, 4 months, 7 days
+  });
+  const setR = (k, v) => setRec(r => ({ ...r, [k]: v }));
+
+  const toggleDay = (idx) => {
+    setRec(r => ({
+      ...r,
+      daysOfWeek: r.daysOfWeek.includes(idx)
+        ? r.daysOfWeek.filter(d => d !== idx)
+        : [...r.daysOfWeek, idx],
+    }));
+  };
+
+  // Preview count for recurring tasks
+  const previewCount = useMemo(() => {
+    if (rec.type === "once") return 1;
+    if (rec.type === "daily") return Math.max(1, parseInt(rec.durationCount, 10) || 1);
+    if (rec.type === "weekly") {
+      const weeks = Math.max(1, parseInt(rec.durationCount, 10) || 1);
+      const dayCount = rec.daysOfWeek.length;
+      return weeks * dayCount;
+    }
+    if (rec.type === "monthly") return Math.max(1, parseInt(rec.durationCount, 10) || 1);
+    return 1;
+  }, [rec]);
+
+  const handleSave = () => {
+    if (!draft.title.trim()) {
+      window.alert("Please enter a task title!");
+      return;
+    }
+
+    // On EDIT — never regenerate; just update single task
+    if (!isNew) {
+      onSave(draft);
+      return;
+    }
+
+    // On NEW — check recurrence
+    if (rec.type === "once") {
+      onSave(draft);
+      return;
+    }
+
+    if (rec.type === "weekly" && rec.daysOfWeek.length === 0) {
+      window.alert("Please select at least one day for weekly recurrence!");
+      return;
+    }
+
+    const instances = generateRecurringInstances(draft, rec);
+    if (instances.length === 0) {
+      window.alert("No instances generated. Please check your settings.");
+      return;
+    }
+
+    const ok = window.confirm(
+      `This will create ${instances.length} ${instances.length === 1 ? "task" : "tasks"}. Continue?`
+    );
+    if (!ok) return;
+    onSaveMany(instances);
+  };
+
+  return (
+    <div style={styles.modalOverlay} onClick={onClose}>
+      <div style={styles.modalBox} onClick={e => e.stopPropagation()}>
+        <div style={styles.modalHeader}>
+          <div>
+            <p style={styles.modalKicker}>{isNew ? "NEW ENTRY" : "EDIT ENTRY"}</p>
+            <h2 style={styles.modalTitle}>{isNew ? "Add a Task" : "Update Task"}</h2>
+          </div>
+          <button onClick={onClose} style={styles.modalClose}>✕</button>
+        </div>
+
+        <div style={styles.modalBody}>
+          <Field label="TASK TITLE">
+            <input
+              value={draft.title}
+              onChange={e => set("title", e.target.value)}
+              placeholder="e.g. GSTR-1 filing for Tabeer March"
+              style={{ ...styles.modalInput, fontFamily: "'Fraunces', serif", fontSize: 15 }}
+              autoFocus
+            />
+          </Field>
+
+          <Field label="DESCRIPTION / NOTES">
+            <textarea
+              value={draft.description}
+              onChange={e => set("description", e.target.value)}
+              placeholder="Details, context, instructions…"
+              rows={3}
+              style={{ ...styles.modalInput, resize: "none", fontFamily: "'DM Sans', sans-serif" }}
+            />
+          </Field>
+
+          <div style={styles.modalGrid2}>
+            <Field label="ASSIGNED TO">
+              <Select value={draft.assignee} options={TEAM} onChange={v => set("assignee", v)} />
+            </Field>
+            <Field label="CLIENT">
+              <Select value={draft.client} options={CLIENTS} onChange={v => set("client", v)} />
+            </Field>
+          </div>
+
+          <div style={styles.modalGrid2}>
+            <Field label="CATEGORY">
+              <Select value={draft.category} options={CATEGORIES} onChange={v => set("category", v)} />
+            </Field>
+            <Field label="PRIORITY">
+              <Select value={draft.priority} options={PRIORITIES} onChange={v => set("priority", v)} />
+            </Field>
+          </div>
+
+          {/* RECURRENCE — only for NEW tasks */}
+          {isNew && (
+            <div style={styles.recurrenceBox}>
+              <p style={styles.recurrenceTitle}>↻ RECURRENCE</p>
+
+              {/* Type selector */}
+              <div style={styles.recTypeRow}>
+                {RECURRENCE_TYPES.map(type => {
+                  const active = rec.type === type;
+                  return (
+                    <button
+                      key={type}
+                      type="button"
+                      onClick={() => setR("type", type)}
+                      style={{
+                        ...styles.recTypeBtn,
+                        background: active ? INK : "#fff",
+                        color: active ? "#fef3c7" : "#44403c",
+                        borderColor: active ? INK : "#d6d3d1",
+                      }}
+                    >
+                      {RECURRENCE_LABEL[type]}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Date row — label changes based on type */}
+              <div style={styles.modalGrid2}>
+                <Field label={rec.type === "once" ? "DUE DATE" : "START DATE"}>
+                  <input
+                    type="date"
+                    value={draft.dueDate}
+                    onChange={e => set("dueDate", e.target.value)}
+                    style={styles.modalInput}
+                  />
+                </Field>
+
+                {rec.type === "daily" && (
+                  <Field label="FOR HOW MANY DAYS">
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={rec.durationCount}
+                      onChange={e => setR("durationCount", e.target.value)}
+                      style={styles.modalInput}
+                    />
+                  </Field>
+                )}
+
+                {rec.type === "weekly" && (
+                  <Field label="FOR HOW MANY WEEKS">
+                    <input
+                      type="number"
+                      min={1}
+                      max={52}
+                      value={rec.durationCount}
+                      onChange={e => setR("durationCount", e.target.value)}
+                      style={styles.modalInput}
+                    />
+                  </Field>
+                )}
+
+                {rec.type === "monthly" && (
+                  <Field label="DAY OF MONTH (1–31)">
+                    <input
+                      type="number"
+                      min={1}
+                      max={31}
+                      value={rec.dayOfMonth}
+                      onChange={e => setR("dayOfMonth", e.target.value)}
+                      style={styles.modalInput}
+                    />
+                  </Field>
+                )}
+              </div>
+
+              {/* Days of week picker for weekly */}
+              {rec.type === "weekly" && (
+                <Field label="WHICH DAYS OF THE WEEK">
+                  <div style={styles.dayPickerRow}>
+                    {DAYS_OF_WEEK.map(d => {
+                      const active = rec.daysOfWeek.includes(d.idx);
+                      return (
+                        <button
+                          key={d.idx}
+                          type="button"
+                          onClick={() => toggleDay(d.idx)}
+                          style={{
+                            ...styles.dayPickerBtn,
+                            background: active ? INK : "#fff",
+                            color: active ? "#fef3c7" : "#44403c",
+                            borderColor: active ? INK : "#d6d3d1",
+                          }}
+                        >
+                          {d.short}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Field>
+              )}
+
+              {/* Months count for monthly */}
+              {rec.type === "monthly" && (
+                <Field label="FOR HOW MANY MONTHS">
+                  <input
+                    type="number"
+                    min={1}
+                    max={36}
+                    value={rec.durationCount}
+                    onChange={e => setR("durationCount", e.target.value)}
+                    style={{ ...styles.modalInput, maxWidth: 200 }}
+                  />
+                </Field>
+              )}
+
+              {/* Preview */}
+              {rec.type !== "once" && (
+                <div style={styles.recPreview}>
+                  <span style={{ fontFamily: FONT_MONO, fontSize: 10, color: "#a8a29e", letterSpacing: 1 }}>
+                    PREVIEW
+                  </span>
+                  <span style={styles.recPreviewText}>
+                    {previewCount} {previewCount === 1 ? "task" : "tasks"} will be created
+                    {rec.type === "weekly" && rec.daysOfWeek.length === 0 && " (select at least one day)"}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Status — only on edit (new tasks always start as pending) */}
+          {!isNew && (
+            <div style={styles.modalGrid2}>
+              <Field label="DUE DATE">
+                <input
+                  type="date"
+                  value={draft.dueDate}
+                  onChange={e => set("dueDate", e.target.value)}
+                  style={styles.modalInput}
+                />
+              </Field>
+              <Field label="STATUS">
+                <Select
+                  value={draft.status}
+                  options={STATUSES}
+                  display={STATUS_LABEL}
+                  onChange={v => set("status", v)}
+                />
+              </Field>
+            </div>
+          )}
+        </div>
+
+        <div style={styles.modalFooter}>
+          <button onClick={onClose} style={styles.cancelBtn}>Cancel</button>
+          <button onClick={handleSave} className="ctl-btn-primary" style={styles.saveBtn}>
+            ✓ {isNew ? (rec.type === "once" ? "Add Task" : `Add ${previewCount} Tasks`) : "Save Changes"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   ManageModal — bulk manage tasks for a selected person
+   ============================================================ */
+function ManageModal({ tasks, onClose, onDeleteIds, onDeleteAllForUser, onEditTask }) {
+  const [user, setUser] = useState("");
+  const [scope, setScope] = useState("future"); // all | future | today | overdue | done
+  const [selected, setSelected] = useState(() => new Set());
+
+  const SCOPES = [
+    { key: "all", label: "All" },
+    { key: "future", label: "Future" },
+    { key: "today", label: "Today" },
+    { key: "overdue", label: "Overdue" },
+    { key: "done", label: "Done" },
+  ];
+
+  const today = todayISO();
+
+  const allUserTasks = useMemo(
+    () => tasks.filter(t => user && t.assignee === user),
+    [tasks, user]
+  );
+
+  const userStats = useMemo(() => ({
+    total: allUserTasks.length,
+    future: allUserTasks.filter(t => t.dueDate && t.dueDate > today).length,
+    todayCount: allUserTasks.filter(t => t.dueDate === today).length,
+    overdue: allUserTasks.filter(t => t.dueDate && t.dueDate < today && t.status !== "done").length,
+    done: allUserTasks.filter(t => t.status === "done").length,
+    pending: allUserTasks.filter(t => t.status === "pending").length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [allUserTasks]);
+
+  const scopedTasks = useMemo(() => {
+    return allUserTasks
+      .filter(t => {
+        if (scope === "all") return true;
+        if (scope === "future") return t.dueDate && t.dueDate > today;
+        if (scope === "today") return t.dueDate === today;
+        if (scope === "overdue") return t.dueDate && t.dueDate < today && t.status !== "done";
+        if (scope === "done") return t.status === "done";
+        return true;
+      })
+      .sort((a, b) => (a.dueDate || "").localeCompare(b.dueDate || ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allUserTasks, scope]);
+
+  // Reset selection when user or scope changes
+  const userScopeKey = `${user}|${scope}`;
+  useEffect(() => {
+    setSelected(new Set());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userScopeKey]);
+
+  const toggleOne = (id) => {
+    setSelected(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const allSelectedInScope = scopedTasks.length > 0 && scopedTasks.every(t => selected.has(t.id));
+  const toggleSelectAll = () => {
+    if (allSelectedInScope) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(scopedTasks.map(t => t.id)));
+    }
+  };
+
+  const handleDeleteSelected = () => {
+    if (selected.size === 0) return;
+    const ok = window.confirm(`Permanently delete ${selected.size} ${selected.size === 1 ? "task" : "tasks"}?`);
+    if (!ok) return;
+    onDeleteIds([...selected]);
+    setSelected(new Set());
+  };
+
+  const handleDeleteAllInScope = () => {
+    if (scopedTasks.length === 0) return;
+    const scopeName = SCOPES.find(s => s.key === scope)?.label || scope;
+    const ok = window.confirm(
+      `Delete all ${scopeName.toLowerCase()} (${scopedTasks.length}) tasks for ${user}?\n\nThis action cannot be undone.`
+    );
+    if (!ok) return;
+    onDeleteIds(scopedTasks.map(t => t.id));
+    setSelected(new Set());
+  };
+
+  const handleNuke = () => {
+    if (!user || allUserTasks.length === 0) return;
+    const ok = window.confirm(
+      `⚠️ Delete ALL ${allUserTasks.length} tasks for ${user}?\n\n` +
+      `Includes: future, today, overdue, completed — all of them.\n\nThis action cannot be undone.`
+    );
+    if (!ok) return;
+    onDeleteAllForUser(user);
+    setSelected(new Set());
+  };
+
+  return (
+    <div style={styles.modalOverlay} onClick={onClose}>
+      <div style={{ ...styles.modalBox, maxWidth: 720 }} onClick={e => e.stopPropagation()}>
+        <div style={styles.modalHeader}>
+          <div>
+            <p style={styles.modalKicker}>BULK MANAGE</p>
+            <h2 style={styles.modalTitle}>Manage Tasks by Person</h2>
+          </div>
+          <button onClick={onClose} style={styles.modalClose}>✕</button>
+        </div>
+
+        <div style={styles.modalBody}>
+          <Field label="SELECT PERSON">
+            <Select
+              value={user}
+              options={["", ...TEAM]}
+              display={{ "": "— Choose person —" }}
+              onChange={setUser}
+            />
+          </Field>
+
+          {!user && (
+            <div style={styles.manageHintBox}>
+              <p style={{ margin: 0, fontFamily: FONT_SERIF, fontStyle: "italic", color: "#78716c", fontSize: 14 }}>
+                Select a person above — then you can manage their tasks.
+              </p>
+            </div>
+          )}
+
+          {user && (
+            <>
+              {/* Stats summary */}
+              <div style={styles.manageStatsRow}>
+                <ManageStat label="Total" value={userStats.total} />
+                <ManageStat label="Future" value={userStats.future} color="#5b21b6" />
+                <ManageStat label="Today" value={userStats.todayCount} color="#0369a1" />
+                <ManageStat label="Overdue" value={userStats.overdue} color="#b91c1c" />
+                <ManageStat label="Done" value={userStats.done} color="#047857" />
+              </div>
+
+              {/* Scope chips */}
+              <div>
+                <span style={styles.fieldLabel}>SHOW</span>
+                <div style={styles.scopeRow}>
+                  {SCOPES.map(s => {
+                    const active = scope === s.key;
+                    return (
+                      <button
+                        key={s.key}
+                        onClick={() => setScope(s.key)}
+                        style={{
+                          ...styles.scopeBtn,
+                          background: active ? INK : "#fff",
+                          color: active ? "#fef3c7" : "#44403c",
+                          borderColor: active ? INK : "#d6d3d1",
+                        }}
+                      >
+                        {s.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Task list */}
+              {scopedTasks.length === 0 ? (
+                <div style={styles.manageHintBox}>
+                  <p style={{ margin: 0, fontSize: 13, color: "#78716c" }}>
+                    {user} has no {SCOPES.find(s => s.key === scope)?.label.toLowerCase()} tasks.
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  {/* Select-all bar */}
+                  <div style={styles.selectAllBar}>
+                    <label style={styles.selectAllLabel}>
+                      <input
+                        type="checkbox"
+                        checked={allSelectedInScope}
+                        onChange={toggleSelectAll}
+                        style={{ marginRight: 6 }}
+                      />
+                      Select all ({scopedTasks.length})
+                    </label>
+                    {selected.size > 0 && (
+                      <span style={{ fontSize: 11, fontFamily: FONT_MONO, color: "#78716c" }}>
+                        {selected.size} selected
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={styles.manageTaskList}>
+                    {scopedTasks.map(t => {
+                      const isSel = selected.has(t.id);
+                      const isFuture = t.dueDate && t.dueDate > today;
+                      const isOverdue = t.dueDate && t.dueDate < today && t.status !== "done";
+                      const isDone = t.status === "done";
+                      const tagColor = isDone ? "#a8a29e" :
+                                       isFuture ? "#5b21b6" :
+                                       isOverdue ? "#b91c1c" : "#0369a1";
+                      return (
+                        <div
+                          key={t.id}
+                          style={{
+                            ...styles.manageTaskRow,
+                            background: isSel ? "#fff5e6" : "#fff",
+                            borderColor: isSel ? "#f59e0b" : "#e7e5e4",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSel}
+                            onChange={() => toggleOne(t.id)}
+                            style={{ flexShrink: 0 }}
+                          />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={styles.manageTaskTitle}>
+                              {t.title || <span style={{ color: "#a8a29e", fontStyle: "italic" }}>Untitled</span>}
+                            </div>
+                            <div style={styles.manageTaskMeta}>
+                              <span style={{ color: tagColor, fontFamily: FONT_MONO, fontSize: 10 }}>
+                                {fmtDate(t.dueDate)}
+                              </span>
+                              <span style={{ color: "#d6d3d1" }}>·</span>
+                              <span>{t.client}</span>
+                              <span style={{ color: "#d6d3d1" }}>·</span>
+                              <span>{t.category}</span>
+                              {t.recurringInfo && (
+                                <>
+                                  <span style={{ color: "#d6d3d1" }}>·</span>
+                                  <span style={{ color: "#5b21b6" }}>
+                                    ↻ {t.recurringInfo.occurrence}/{t.recurringInfo.total}
+                                  </span>
+                                </>
+                              )}
+                              {isDone && (
+                                <>
+                                  <span style={{ color: "#d6d3d1" }}>·</span>
+                                  <span style={{ color: "#047857" }}>✓ Done</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => onEditTask(t)}
+                            style={styles.manageRowBtn}
+                            title="Edit task"
+                          >
+                            ✎
+                          </button>
+                          <button
+                            onClick={() => {
+                              if (window.confirm("Delete this task?")) {
+                                onDeleteIds([t.id]);
+                              }
+                            }}
+                            style={{ ...styles.manageRowBtn, color: "#b91c1c" }}
+                            title="Delete task"
+                          >
+                            🗑
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Bulk action buttons */}
+              <div style={styles.bulkActionBar}>
+                <button
+                  onClick={handleDeleteSelected}
+                  disabled={selected.size === 0}
+                  style={{
+                    ...styles.bulkBtn,
+                    opacity: selected.size === 0 ? 0.4 : 1,
+                    cursor: selected.size === 0 ? "not-allowed" : "pointer",
+                  }}
+                >
+                  🗑 Delete Selected {selected.size > 0 && `(${selected.size})`}
+                </button>
+
+                <button
+                  onClick={handleDeleteAllInScope}
+                  disabled={scopedTasks.length === 0}
+                  style={{
+                    ...styles.bulkBtn,
+                    opacity: scopedTasks.length === 0 ? 0.4 : 1,
+                    cursor: scopedTasks.length === 0 ? "not-allowed" : "pointer",
+                  }}
+                >
+                  Delete all {SCOPES.find(s => s.key === scope)?.label.toLowerCase()} ({scopedTasks.length})
+                </button>
+
+                <div style={{ flex: 1 }} />
+
+                <button
+                  onClick={handleNuke}
+                  disabled={allUserTasks.length === 0}
+                  style={{
+                    ...styles.bulkBtnDanger,
+                    opacity: allUserTasks.length === 0 ? 0.4 : 1,
+                    cursor: allUserTasks.length === 0 ? "not-allowed" : "pointer",
+                  }}
+                >
+                  ⚠ Delete ALL ({allUserTasks.length})
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div style={styles.modalFooter}>
+          <button onClick={onClose} style={styles.cancelBtn}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ManageStat({ label, value, color }) {
+  return (
+    <div style={styles.manageStat}>
+      <p style={{ ...styles.statLabel, marginBottom: 2 }}>{label}</p>
+      <p style={{ ...styles.statValue, fontSize: 22, color: color || "#44403c" }}>{value}</p>
+    </div>
+  );
+}
+
+/* ---------- small components ---------- */
+function Field({ label, children }) {
+  return (
+    <label style={{ display: "block" }}>
+      <span style={styles.fieldLabel}>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function Select({ value, options, onChange, display }) {
+  return (
+    <select
+      value={value}
+      onChange={e => onChange(e.target.value)}
+      style={{ ...styles.modalInput, cursor: "pointer", appearance: "auto" }}
+    >
+      {options.map(o => (
+        <option key={o} value={o}>{display && display[o] ? display[o] : o}</option>
+      ))}
+    </select>
+  );
+}
+
+function Badge({ children, color, bg, border }) {
+  return (
+    <span style={{
+      fontSize: 10,
+      fontFamily: "'JetBrains Mono', monospace",
+      textTransform: "uppercase",
+      letterSpacing: 0.5,
+      color, background: bg,
+      border: `1px solid ${border}`,
+      padding: "2px 8px",
+      borderRadius: 999,
+      whiteSpace: "nowrap",
+    }}>{children}</span>
+  );
+}
+
+/* ============================================================
+   STYLES
+   ============================================================ */
+const FONT_BODY = "'DM Sans', system-ui, -apple-system, sans-serif";
+const FONT_SERIF = "'Fraunces', Georgia, serif";
+const FONT_MONO = "'JetBrains Mono', Menlo, monospace";
+
+const INK = "#2A1810";
+const PAPER = "#FAF6EE";
+
+const styles = {
+  root: {
+    minHeight: "100vh",
+    background: PAPER,
+    fontFamily: FONT_BODY,
+    color: INK,
+    padding: "32px 24px",
+    backgroundImage: `radial-gradient(rgba(120, 90, 50, 0.04) 1px, transparent 1px), radial-gradient(rgba(120, 90, 50, 0.03) 1px, transparent 1px)`,
+    backgroundSize: "22px 22px, 11px 11px",
+    backgroundPosition: "0 0, 11px 11px",
+  },
+
+  header: {
+    maxWidth: 1100,
+    margin: "0 auto",
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    flexWrap: "wrap",
+    gap: 16,
+    paddingBottom: 8,
+  },
+  headerLeft: { display: "flex", alignItems: "center", gap: 12 },
+  logo: {
+    width: 44, height: 44, borderRadius: "50%",
+    background: "#2D3A2E", color: "#fef3c7",
+    display: "flex", alignItems: "center", justifyContent: "center",
+    fontFamily: FONT_SERIF, fontWeight: 600, fontSize: 17,
+  },
+  title: {
+    margin: 0,
+    fontFamily: FONT_SERIF,
+    fontSize: 36,
+    fontWeight: 600,
+    color: INK,
+    letterSpacing: -0.5,
+    lineHeight: 1,
+  },
+  subtitle: {
+    margin: "6px 0 0",
+    fontSize: 11,
+    color: "#78716c",
+    fontFamily: FONT_MONO,
+    letterSpacing: 1.2,
+  },
+  headerRight: { display: "flex", alignItems: "center", gap: 16 },
+  dateText: { margin: 0, fontFamily: FONT_SERIF, fontStyle: "italic", color: "#78716c", fontSize: 13 },
+  savedText: { margin: "2px 0 0", fontFamily: FONT_MONO, fontSize: 9, color: "#a8a29e", letterSpacing: 1 },
+
+  addBtn: {
+    background: INK, color: "#fef3c7",
+    border: "none", borderRadius: 999,
+    padding: "10px 20px", fontSize: 13, fontWeight: 500,
+    cursor: "pointer", fontFamily: FONT_BODY,
+    transition: "background 0.15s",
+  },
+  manageBtn: {
+    background: "#fff",
+    color: "#44403c",
+    border: "1px solid #d6d3d1",
+    borderRadius: 999,
+    padding: "9px 16px",
+    fontSize: 13,
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+  },
+
+  divider: {
+    maxWidth: 1100, margin: "24px auto",
+    height: 1,
+    background: `linear-gradient(90deg, transparent, ${INK} 20%, ${INK} 80%, transparent)`,
+    opacity: 0.3,
+  },
+  dividerSubtle: {
+    maxWidth: 1100, margin: "16px auto 12px",
+    height: 1,
+    background: `linear-gradient(90deg, transparent, ${INK} 20%, ${INK} 80%, transparent)`,
+    opacity: 0.15,
+  },
+
+  statsGrid: {
+    maxWidth: 1100, margin: "0 auto",
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+    gap: 12,
+    paddingBottom: 16,
+  },
+  statCard: {
+    background: "#fff",
+    border: "1px solid #e7e5e4",
+    borderRadius: 12,
+    padding: 14,
+    boxShadow: "0 1px 3px rgba(40, 25, 10, 0.04)",
+  },
+  statLabel: {
+    margin: 0,
+    fontSize: 9, fontFamily: FONT_MONO,
+    textTransform: "uppercase", letterSpacing: 1.5,
+    color: "#a8a29e",
+    marginBottom: 4,
+  },
+  statValue: {
+    margin: 0,
+    fontFamily: FONT_SERIF, fontSize: 26, fontWeight: 600,
+    lineHeight: 1,
+  },
+  statSub: { margin: "4px 0 0", fontSize: 11, color: "#a8a29e" },
+
+  filterBar: {
+    maxWidth: 1100, margin: "0 auto",
+    background: "#fff",
+    border: "1px solid #e7e5e4",
+    borderRadius: 16,
+    padding: 10,
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 16,
+    boxShadow: "0 1px 3px rgba(40, 25, 10, 0.04)",
+  },
+  searchWrap: { display: "flex", alignItems: "center", gap: 6, padding: "0 8px", flex: 1, minWidth: 180 },
+  searchIcon: { color: "#a8a29e", fontSize: 16 },
+  searchInput: {
+    flex: 1, border: "none", background: "transparent",
+    fontSize: 13, color: INK, fontFamily: FONT_BODY,
+    padding: "6px 0",
+  },
+  filterPill: {
+    display: "flex", alignItems: "center", gap: 6,
+    padding: "6px 12px", borderRadius: 999,
+    fontSize: 12, border: "1px solid",
+    cursor: "pointer", fontFamily: FONT_BODY,
+    transition: "all 0.15s",
+  },
+  clearBtn: {
+    background: "transparent", border: "none",
+    fontSize: 11, color: "#78716c", textDecoration: "underline",
+    cursor: "pointer", padding: "4px 8px", fontFamily: FONT_BODY,
+  },
+  dropdownOverlay: {
+    position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 10,
+  },
+  dropdown: {
+    position: "absolute", top: "100%", left: 0, marginTop: 4,
+    background: "#fff",
+    border: "1px solid #e7e5e4",
+    borderRadius: 8,
+    boxShadow: "0 4px 12px rgba(40, 25, 10, 0.1)",
+    zIndex: 20,
+    minWidth: 180, maxHeight: 320, overflowY: "auto",
+    padding: "4px 0",
+  },
+  dropdownItem: {
+    display: "block",
+    width: "100%", textAlign: "left",
+    padding: "6px 12px",
+    fontSize: 12, border: "none", background: "transparent",
+    cursor: "pointer", fontFamily: FONT_BODY,
+    color: INK,
+  },
+
+  main: { maxWidth: 1100, margin: "0 auto", paddingBottom: 60 },
+
+  emptyState: {
+    background: "#fff",
+    border: "1.5px dashed #d6d3d1",
+    borderRadius: 16,
+    padding: "48px 24px", textAlign: "center",
+  },
+  emptyIcon: { fontSize: 36, color: "#d6d3d1", marginBottom: 12 },
+  emptyTitle: { margin: "0 0 4px", fontFamily: FONT_SERIF, fontSize: 20, color: "#44403c" },
+  emptySub: { margin: "0 0 16px", fontSize: 13, color: "#78716c" },
+
+  taskCard: {
+    background: "#fff",
+    borderRadius: 12,
+    marginBottom: 8,
+    boxShadow: "0 1px 3px rgba(40, 25, 10, 0.04)",
+    transition: "all 0.15s",
+  },
+  taskTop: { display: "flex", alignItems: "flex-start", gap: 12, padding: 14 },
+  statusBtn: {
+    background: "transparent", border: "none",
+    cursor: "pointer", padding: 0,
+    fontSize: 22, lineHeight: 1, marginTop: 2,
+    fontFamily: "monospace",
+    transition: "transform 0.15s",
+  },
+  statusBtnInner: {},
+  taskIdx: {
+    fontFamily: FONT_MONO, fontSize: 10,
+    color: "#d6d3d1", marginTop: 6, width: 22, flexShrink: 0,
+  },
+  taskTitleRow: {
+    display: "flex", justifyContent: "space-between",
+    alignItems: "flex-start", gap: 12, flexWrap: "wrap",
+  },
+  taskTitle: {
+    margin: 0, fontFamily: FONT_SERIF,
+    fontSize: 17, fontWeight: 500, color: INK, lineHeight: 1.3,
+  },
+  taskBadges: { display: "flex", gap: 4, flexShrink: 0, flexWrap: "wrap" },
+  taskMeta: {
+    display: "flex", flexWrap: "wrap", alignItems: "center",
+    gap: "6px 14px", marginTop: 8, fontSize: 12, color: "#57534e",
+  },
+  metaItem: { display: "inline-flex", alignItems: "center", gap: 4 },
+  metaDot: { color: "#d6d3d1" },
+  assigneeBadge: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "2px 10px", borderRadius: 999, fontSize: 11, fontWeight: 500,
+  },
+  assigneeInitials: { fontSize: 9, fontWeight: 700, fontFamily: FONT_MONO },
+  expandBtn: {
+    background: "transparent", border: "none",
+    cursor: "pointer", padding: 6, borderRadius: 6,
+    fontSize: 14, color: "#a8a29e",
+    transition: "background 0.15s",
+  },
+  expandedSection: {
+    borderTop: "1px solid #f5f5f4",
+    padding: "16px",
+    background: "rgba(245, 245, 244, 0.4)",
+    borderBottomLeftRadius: 12, borderBottomRightRadius: 12,
+  },
+  taskDesc: {
+    margin: "0 0 16px",
+    fontSize: 13, color: "#44403c", lineHeight: 1.6,
+    whiteSpace: "pre-wrap",
+  },
+  actionRow: { display: "flex", alignItems: "center", gap: 8, marginBottom: 12, flexWrap: "wrap" },
+  actionBtn: {
+    background: "#fff", border: "1px solid #e7e5e4",
+    padding: "6px 12px", borderRadius: 6,
+    fontSize: 12, color: "#44403c", cursor: "pointer",
+    fontFamily: FONT_BODY,
+  },
+  completedAt: { marginLeft: "auto", fontSize: 10, color: "#a8a29e", fontFamily: FONT_MONO },
+  notesLabel: {
+    fontSize: 9, fontFamily: FONT_MONO,
+    textTransform: "uppercase", letterSpacing: 1.5,
+    color: "#a8a29e", margin: "8px 0 6px",
+  },
+  noteCard: {
+    background: "#fff",
+    border: "1px solid #e7e5e4",
+    borderRadius: 6, padding: "8px 12px",
+    marginBottom: 6,
+  },
+  noteText: { margin: 0, fontSize: 13, color: "#44403c", whiteSpace: "pre-wrap" },
+  noteTime: { margin: "4px 0 0", fontSize: 10, color: "#a8a29e", fontFamily: FONT_MONO },
+  noteInputRow: { display: "flex", gap: 6, marginTop: 8 },
+  noteInput: {
+    flex: 1, background: "#fff",
+    border: "1px solid #e7e5e4", borderRadius: 6,
+    padding: "6px 12px", fontSize: 13, fontFamily: FONT_BODY, color: INK,
+  },
+  sendBtn: {
+    background: INK, color: "#fef3c7",
+    border: "none", borderRadius: 6,
+    padding: "6px 14px", fontSize: 12, cursor: "pointer", fontFamily: FONT_BODY,
+  },
+
+  footer: { maxWidth: 1100, margin: "0 auto", textAlign: "center", paddingBottom: 24 },
+  footerText: {
+    margin: 0, fontSize: 11, color: "#a8a29e",
+    fontFamily: FONT_SERIF, fontStyle: "italic",
+  },
+
+  /* MODAL */
+  modalOverlay: {
+    position: "fixed", inset: 0,
+    background: "rgba(40, 25, 10, 0.4)",
+    backdropFilter: "blur(4px)",
+    display: "flex", alignItems: "center", justifyContent: "center",
+    padding: 16, zIndex: 100,
+  },
+  modalBox: {
+    background: PAPER,
+    borderRadius: 16,
+    maxWidth: 560, width: "100%",
+    maxHeight: "90vh", overflowY: "auto",
+    boxShadow: "0 24px 60px rgba(0,0,0,0.25)",
+  },
+  modalHeader: {
+    position: "sticky", top: 0, zIndex: 1, background: PAPER,
+    borderBottom: "1px solid #e7e5e4",
+    padding: "16px 24px",
+    display: "flex", justifyContent: "space-between", alignItems: "center",
+  },
+  modalKicker: {
+    margin: 0, fontSize: 9, fontFamily: FONT_MONO,
+    textTransform: "uppercase", letterSpacing: 1.5, color: "#a8a29e",
+  },
+  modalTitle: { margin: "2px 0 0", fontFamily: FONT_SERIF, fontSize: 20, fontWeight: 600, color: INK },
+  modalClose: {
+    background: "transparent", border: "none", cursor: "pointer",
+    fontSize: 18, color: "#78716c", padding: 6, borderRadius: 999,
+  },
+  modalBody: { padding: 24, display: "flex", flexDirection: "column", gap: 14 },
+  modalGrid2: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 },
+  modalInput: {
+    width: "100%", background: "#fff",
+    border: "1px solid #d6d3d1", borderRadius: 8,
+    padding: "9px 12px", fontSize: 13,
+    color: INK, fontFamily: FONT_BODY,
+  },
+  fieldLabel: {
+    display: "block",
+    fontSize: 9, fontFamily: FONT_MONO,
+    textTransform: "uppercase", letterSpacing: 1.5,
+    color: "#78716c",
+    marginBottom: 5,
+  },
+  modalFooter: {
+    position: "sticky", bottom: 0, zIndex: 1, background: PAPER,
+    borderTop: "1px solid #e7e5e4",
+    padding: "14px 24px",
+    display: "flex", justifyContent: "flex-end", gap: 8,
+  },
+  cancelBtn: {
+    background: "transparent", border: "none",
+    padding: "8px 16px", fontSize: 13, color: "#44403c",
+    cursor: "pointer", borderRadius: 8, fontFamily: FONT_BODY,
+  },
+  saveBtn: {
+    background: INK, color: "#fef3c7",
+    border: "none", borderRadius: 8,
+    padding: "9px 20px", fontSize: 13, fontWeight: 500,
+    cursor: "pointer", fontFamily: FONT_BODY,
+    display: "inline-flex", alignItems: "center", gap: 6,
+  },
+
+  /* RECURRENCE */
+  recurrenceBox: {
+    background: "#faf5e9",
+    border: "1px solid #e7dfc6",
+    borderRadius: 10,
+    padding: 14,
+    display: "flex",
+    flexDirection: "column",
+    gap: 12,
+    marginTop: 4,
+  },
+  recurrenceTitle: {
+    margin: 0,
+    fontSize: 10,
+    fontFamily: FONT_MONO,
+    letterSpacing: 1.5,
+    color: "#78716c",
+  },
+  recTypeRow: {
+    display: "flex",
+    gap: 6,
+    flexWrap: "wrap",
+  },
+  recTypeBtn: {
+    flex: "1 1 80px",
+    padding: "8px 12px",
+    border: "1px solid",
+    borderRadius: 8,
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+    transition: "all 0.15s",
+  },
+  dayPickerRow: {
+    display: "flex",
+    gap: 4,
+    flexWrap: "wrap",
+  },
+  dayPickerBtn: {
+    minWidth: 44,
+    padding: "8px 10px",
+    border: "1px solid",
+    borderRadius: 8,
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+    fontFamily: FONT_MONO,
+    letterSpacing: 0.5,
+    transition: "all 0.15s",
+  },
+  recPreview: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    padding: "8px 12px",
+    background: "#fff",
+    border: "1px dashed #d6d3d1",
+    borderRadius: 6,
+  },
+  recPreviewText: {
+    fontFamily: FONT_SERIF,
+    fontStyle: "italic",
+    fontSize: 13,
+    color: "#44403c",
+  },
+
+  /* MANAGE MODAL */
+  manageHintBox: {
+    background: "#fff",
+    border: "1px dashed #d6d3d1",
+    borderRadius: 8,
+    padding: "16px 14px",
+    textAlign: "center",
+  },
+  manageStatsRow: {
+    display: "grid",
+    gridTemplateColumns: "repeat(5, 1fr)",
+    gap: 8,
+    background: "#faf5e9",
+    border: "1px solid #e7dfc6",
+    borderRadius: 10,
+    padding: 12,
+  },
+  manageStat: {
+    textAlign: "center",
+  },
+  scopeRow: {
+    display: "flex",
+    gap: 6,
+    flexWrap: "wrap",
+    marginTop: 4,
+  },
+  scopeBtn: {
+    padding: "6px 14px",
+    border: "1px solid",
+    borderRadius: 999,
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+    transition: "all 0.15s",
+  },
+  selectAllBar: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    padding: "6px 4px",
+    borderBottom: "1px solid #e7e5e4",
+    marginBottom: 6,
+  },
+  selectAllLabel: {
+    display: "flex",
+    alignItems: "center",
+    fontSize: 12,
+    color: "#44403c",
+    cursor: "pointer",
+    fontWeight: 500,
+  },
+  manageTaskList: {
+    maxHeight: 320,
+    overflowY: "auto",
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    paddingRight: 2,
+  },
+  manageTaskRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    padding: "8px 12px",
+    borderRadius: 8,
+    border: "1px solid",
+    transition: "background 0.15s",
+  },
+  manageTaskTitle: {
+    fontFamily: FONT_SERIF,
+    fontSize: 14,
+    fontWeight: 500,
+    color: INK,
+    lineHeight: 1.3,
+  },
+  manageTaskMeta: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 2,
+    fontSize: 11,
+    color: "#57534e",
+  },
+  manageRowBtn: {
+    background: "transparent",
+    border: "none",
+    cursor: "pointer",
+    fontSize: 14,
+    padding: "4px 8px",
+    borderRadius: 6,
+    color: "#57534e",
+    flexShrink: 0,
+  },
+  bulkActionBar: {
+    display: "flex",
+    gap: 8,
+    flexWrap: "wrap",
+    alignItems: "center",
+    paddingTop: 4,
+  },
+  bulkBtn: {
+    background: "#fff",
+    color: "#44403c",
+    border: "1px solid #d6d3d1",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+  },
+  bulkBtnDanger: {
+    background: "#fef2f2",
+    color: "#b91c1c",
+    border: "1px solid #fecaca",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+  },
+};
